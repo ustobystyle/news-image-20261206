@@ -1,77 +1,94 @@
-// news-image-20261206 entrypoint.
-// Entry for Sunday 6 December 2026: 39 stories from 4 regions in one
-// 1024x1024 newspaper front page (see README.md for the story list).
-// Reads the bundled 1024x1024 entry.png next to this file, checks it is a
-// real PNG of the right size and under the 1 MiB cap, then writes the exact
-// same bytes into $MAKEFUN_OUTPUT_DIR as entry.png (no copyFileSync, so no
-// permission bits are carried over) and re-reads the output to prove it is
-// byte-identical. Node standard library only; no network.
-const fs = require("node:fs");
-const path = require("node:path");
+// Entrypoint for the make.fun news-image-20261206 bounty entry.
+//
+// This script takes the bundled front-page image (entry.png, sitting next
+// to this file), checks that it is a genuine 1024x1024 PNG under 1 MiB,
+// and writes those exact bytes out to the output folder so the entry can
+// be scored. It never changes the image; it only verifies and delivers it.
 
-const MAX_BYTES = 1024 * 1024; // 1 MiB
-const WANT_W = 1024;
-const WANT_H = 1024;
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 
-// PNG file signature: 89 50 4E 47 0D 0A 1A 0A
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_BYTES = 1_048_576;
+const EXPECTED_WIDTH = 1024;
+const EXPECTED_HEIGHT = 1024;
 
-function die(msg) {
-  console.error("main.ts: " + msg);
+// The PNG signature every PNG file starts with.
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+// What a well-formed PNG ends with: a 12-byte IEND chunk.
+const IEND_TAIL = Buffer.from([
+  0x00, 0x00, 0x00, 0x00, // length: zero
+  0x49, 0x45, 0x4e, 0x44, // "IEND"
+  0xae, 0x42, 0x60, 0x82, // CRC for IEND
+]);
+
+function fail(message: string): never {
+  console.error(`error: ${message}`);
   process.exit(1);
 }
 
-// 1. Locate the image bundled next to this script.
-const here = __dirname;
-const sourcePath = path.join(here, "entry.png");
-let payload;
+// Locate the image next to this script, wherever the script is run from.
+const here = dirname(fileURLToPath(import.meta.url));
+const sourcePath = join(here, "entry.png");
+
+let image: Buffer;
 try {
-  payload = fs.readFileSync(sourcePath);
-} catch (e) {
-  die("cannot read bundled entry.png: " + e.message);
+  image = readFileSync(sourcePath);
+} catch {
+  fail(`could not read ${sourcePath}`);
 }
 
-// 2. Validate the PNG signature.
-if (payload.length < 33 || !payload.subarray(0, 8).equals(PNG_MAGIC)) {
-  die("entry.png is not a PNG (bad signature)");
+// 1. It must start with the PNG magic bytes.
+if (image.length < PNG_SIGNATURE.length || !image.subarray(0, 8).equals(PNG_SIGNATURE)) {
+  fail("entry.png does not start with the PNG signature");
 }
 
-// 3. Read width/height out of the IHDR chunk (bytes 16..24, big-endian).
-// Layout: 8-byte signature, 4-byte length, 4-byte "IHDR", then width, height.
-if (payload.toString("ascii", 12, 16) !== "IHDR") {
-  die("entry.png has no IHDR chunk where expected");
-}
-const width = payload.readUInt32BE(16);
-const height = payload.readUInt32BE(20);
-if (width !== WANT_W || height !== WANT_H) {
-  die(`entry.png is ${width}x${height}, expected ${WANT_W}x${WANT_H}`);
+// 2. The size must fit the 1 MiB limit.
+if (image.length > MAX_BYTES) {
+  fail(`entry.png is ${image.length} bytes, over the ${MAX_BYTES} byte limit`);
 }
 
-// 4. Enforce the 1 MiB size cap.
-if (payload.length > MAX_BYTES) {
-  die(`entry.png is ${payload.length} bytes, over the ${MAX_BYTES} byte cap`);
+// 3. Width and height live in the IHDR chunk: bytes 16-19 are the width
+//    and bytes 20-23 are the height, both big-endian 32-bit integers.
+if (image.length < 24) {
+  fail("entry.png is too short to hold a PNG header");
+}
+const width = image.readUInt32BE(16);
+const height = image.readUInt32BE(20);
+if (width !== EXPECTED_WIDTH || height !== EXPECTED_HEIGHT) {
+  fail(`entry.png is ${width}x${height}, expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}`);
 }
 
-// 4b. Confirm the file ends with a proper IEND chunk, so a truncated PNG
-//     (valid header, missing tail) cannot slip through.
-const IEND_TAIL = Buffer.from([
-  0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-]);
-if (!payload.subarray(payload.length - 12).equals(IEND_TAIL)) {
-  die("entry.png has no IEND chunk at the end (file may be truncated)");
+// 4. It must end with a proper IEND chunk.
+if (image.length < IEND_TAIL.length || !image.subarray(image.length - 12).equals(IEND_TAIL)) {
+  fail("entry.png does not end with a valid IEND chunk");
 }
 
-// 5. Resolve the output directory (default /output) and make sure it exists.
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-fs.mkdirSync(outDir, { recursive: true });
-const destPath = path.join(outDir, "entry.png");
-
-// 6. Write the bytes out fresh (writeFileSync, never copyFileSync) and
-//    re-read them to confirm the copy is byte-identical.
-fs.writeFileSync(destPath, payload);
-const written = fs.readFileSync(destPath);
-if (!written.equals(payload)) {
-  die("output entry.png differs from the bundled entry.png");
+// 5. Write the bytes out fresh (a plain write, so no file metadata or
+//    permission bits are carried over from the source file) into the
+//    output directory.
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+try {
+  mkdirSync(outDir, { recursive: true });
+} catch {
+  fail(`could not create output directory ${outDir}`);
+}
+const outPath = join(outDir, "entry.png");
+try {
+  writeFileSync(outPath, image);
+} catch {
+  fail(`could not write ${outPath}`);
 }
 
-console.log(`wrote ${written.length} bytes to ${destPath}`);
+// 6. Read the written file back and make sure it matches byte for byte.
+let written: Buffer;
+try {
+  written = readFileSync(outPath);
+} catch {
+  fail(`could not read back ${outPath}`);
+}
+if (!written.equals(image)) {
+  fail("written entry.png does not match the bundled entry.png");
+}
+
+console.log(`wrote ${written.length} bytes to ${outPath}`);
